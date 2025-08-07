@@ -9,6 +9,71 @@
 
 Radio radio = new RadioModule();
 
+// =============================================================================
+// BUILT-IN LED CONTROL
+// =============================================================================
+
+// LED control macros (active-low)
+#define LED_PIN 25
+#define LED_OFF()  digitalWrite(LED_PIN, LOW)
+#define LED_ON()   digitalWrite(LED_PIN, HIGH)
+
+// =============================================================================
+// DISPLAY TIMEOUT CONTROL
+// =============================================================================
+
+// Display constants
+#define OLED_TIMEOUT_MS (5 * 60 * 1000) // 5 minutes in milliseconds
+
+unsigned long last_activity_time = 0;
+bool oled_active = true;
+
+// AT Protocol constants
+#define AT_BUFFER_SIZE 512
+#define AT_CMD_TIMEOUT 5000
+#define AT_MAX_RETRIES 3
+#define AT_INTER_CMD_DELAY 100
+
+// Device state management
+typedef enum {
+    STATE_IDLE,
+    STATE_WAITING_FOR_DATA,
+    STATE_TRANSMITTING,
+    STATE_ERROR
+} device_state_t;
+
+device_state_t device_state = STATE_IDLE;
+unsigned long state_timeout = 0;
+
+// AT Protocol variables
+char at_buffer[AT_BUFFER_SIZE];
+int at_buffer_pos = 0;
+bool at_command_ready = false;
+
+// =============================================================================
+// DISPLAY TIMEOUT FUNCTIONS
+// =============================================================================
+
+void oled_turn_off() {
+    if (oled_active) {
+        display_turn_off();
+        oled_active = false;
+    }
+}
+
+void oled_turn_on() {
+    if (!oled_active) {
+        display_turn_on();
+        display_status(); // Refresh display
+        oled_active = true;
+    }
+}
+
+void reset_oled_timeout() {
+    last_activity_time = millis();
+    oled_turn_on();
+}
+
 // Global variables for transmission state
 volatile bool console_loop_enable = true;                // Flag to enable/disable console input loop
 volatile bool fifo_empty = false;                        // Flag set by ISR when FIFO has space for more data
@@ -19,16 +84,344 @@ uint8_t tx_data_buffer[2048] = {0};                      // Buffer to hold the e
 int     current_tx_total_length = 0;                     // Total length of the current message being transmitted
 int     current_tx_remaining_length = 0;                 // Number of bytes remaining to be loaded into FIFO for the current message
 int16_t radio_start_transmit_status = RADIOLIB_ERR_NONE; // Stores the result of the radio.startTransmit() call
+int     expected_data_length = 0;                        // Expected data length for SEND command
+unsigned long data_receive_timeout = 0;                  // Timeout for binary data reception
 
 // Radio operation parameters
 float current_tx_frequency = TX_FREQ_DEFAULT;            // Current transmission frequency
 float current_tx_power = TX_POWER_DEFAULT;               // Current transmission power
 
+// =============================================================================
+// AT PROTOCOL FUNCTIONS
+// =============================================================================
+
+void at_send_ok() {
+    Serial.print("OK\r\n");
+    Serial.flush();
+    delay(AT_INTER_CMD_DELAY);
+}
+
+void at_send_error() {
+    Serial.print("ERROR\r\n");
+    Serial.flush();
+    delay(AT_INTER_CMD_DELAY);
+}
+
+void at_send_response(const char* cmd, const char* value) {
+    Serial.print("+");
+    Serial.print(cmd);
+    Serial.print(": ");
+    Serial.print(value);
+    Serial.print("\r\n");
+    at_send_ok();
+}
+
+void at_send_response_float(const char* cmd, float value, int decimals) {
+    Serial.print("+");
+    Serial.print(cmd);
+    Serial.print(": ");
+    Serial.print(value, decimals);
+    Serial.print("\r\n");
+    at_send_ok();
+}
+
+void at_send_response_int(const char* cmd, int value) {
+    Serial.print("+");
+    Serial.print(cmd);
+    Serial.print(": ");
+    Serial.print(value);
+    Serial.print("\r\n");
+    at_send_ok();
+}
+
+void at_reset_state() {
+    device_state = STATE_IDLE;
+    current_tx_total_length = 0;
+    current_tx_remaining_length = 0;
+    expected_data_length = 0;
+    data_receive_timeout = 0;
+    state_timeout = 0;
+    transmission_processing_complete = false;
+    console_loop_enable = true;
+}
+
+void at_flush_serial_buffers() {
+    // Clear any pending data
+    while (Serial.available()) {
+        Serial.read();
+        delay(1);
+    }
+    delay(50); // Give some time for any remaining data
+}
+
+bool at_parse_command(char* cmd_buffer) {
+    reset_oled_timeout();
+    // Remove \r\n from end
+    int len = strlen(cmd_buffer);
+    while (len > 0 && (cmd_buffer[len-1] == '\r' || cmd_buffer[len-1] == '\n')) {
+        cmd_buffer[--len] = '\0';
+    }
+
+    // Skip empty commands
+    if (len == 0) {
+        return true;
+    }
+
+    // Check for AT prefix
+    if (strncmp(cmd_buffer, "AT", 2) != 0) {
+        return false;
+    }
+
+    // Handle basic AT command
+    if (strcmp(cmd_buffer, "AT") == 0) {
+        // Reset state on basic AT command
+        at_reset_state();
+        display_status();
+        at_send_ok();
+        return true;
+    }
+
+    // Check for AT+ commands
+    if (strncmp(cmd_buffer, "AT+", 3) != 0) {
+        return false;
+    }
+
+    char* cmd_start = cmd_buffer + 3;
+    char* equals_pos = strchr(cmd_start, '=');
+    char* query_pos = strchr(cmd_start, '?');
+
+    // Parse command name
+    char cmd_name[32];
+    int cmd_name_len;
+
+    if (equals_pos != NULL) {
+        cmd_name_len = equals_pos - cmd_start;
+    } else if (query_pos != NULL) {
+        cmd_name_len = query_pos - cmd_start;
+    } else {
+        cmd_name_len = strlen(cmd_start);
+    }
+
+    if (cmd_name_len >= sizeof(cmd_name) || cmd_name_len <= 0) {
+        return false;
+    }
+
+    strncpy(cmd_name, cmd_start, cmd_name_len);
+    cmd_name[cmd_name_len] = '\0';
+
+    // Only allow certain commands when waiting for data
+    if (device_state == STATE_WAITING_FOR_DATA) {
+        if (strcmp(cmd_name, "STATUS") != 0 && strcmp(cmd_buffer, "AT") != 0) {
+            at_send_error();
+            return true;
+        }
+    }
+
+    // Handle different commands
+    if (strcmp(cmd_name, "FREQ") == 0) {
+        if (query_pos != NULL) {
+            // Query frequency
+            at_send_response_float("FREQ", current_tx_frequency, 4);
+        } else if (equals_pos != NULL) {
+            // Set frequency
+            float freq = atof(equals_pos + 1);
+            if (freq < 400.0 || freq > 1000.0) {
+                at_send_error();
+                return true;
+            }
+
+            int state = radio.setFrequency(freq);
+            if (state != RADIOLIB_ERR_NONE) {
+                at_send_error();
+                return true;
+            }
+
+            current_tx_frequency = freq;
+            display_status();
+            at_send_ok();
+        }
+        return true;
+    }
+
+    else if (strcmp(cmd_name, "POWER") == 0) {
+        if (query_pos != NULL) {
+            // Query power
+            at_send_response_int("POWER", (int)current_tx_power);
+        } else if (equals_pos != NULL) {
+            // Set power
+            int power = atoi(equals_pos + 1);
+            if (power < -9 || power > 22) {
+                at_send_error();
+                return true;
+            }
+
+            int state = radio.setOutputPower(power);
+            if (state != RADIOLIB_ERR_NONE) {
+                at_send_error();
+                return true;
+            }
+
+            current_tx_power = power;
+            display_status();
+            at_send_ok();
+        }
+        return true;
+    }
+
+    else if (strcmp(cmd_name, "SEND") == 0) {
+        if (equals_pos != NULL) {
+            int bytes_to_read = atoi(equals_pos + 1);
+
+            if (bytes_to_read <= 0 || bytes_to_read > 2048) {
+                at_send_error();
+                return true;
+            }
+
+            // Reset transmission state
+            at_reset_state();
+
+            // Set up for receiving binary data
+            device_state = STATE_WAITING_FOR_DATA;
+            expected_data_length = bytes_to_read;
+            current_tx_total_length = 0;
+            data_receive_timeout = millis() + 15000; // 15 second timeout
+            console_loop_enable = false; // Disable console loop during data reception
+
+            // Clear any pending serial data
+            at_flush_serial_buffers();
+
+            // Send ready response
+            Serial.print("+SEND: READY\r\n");
+            Serial.flush();
+
+            display_status();
+        }
+        return true;
+    }
+
+    else if (strcmp(cmd_name, "STATUS") == 0) {
+        const char* status_str;
+        switch (device_state) {
+            case STATE_IDLE:
+                status_str = "READY";
+                break;
+            case STATE_WAITING_FOR_DATA:
+                status_str = "WAITING_DATA";
+                break;
+            case STATE_TRANSMITTING:
+                status_str = "TRANSMITTING";
+                break;
+            case STATE_ERROR:
+                status_str = "ERROR";
+                break;
+            default:
+                status_str = "UNKNOWN";
+                break;
+        }
+        at_send_response("STATUS", status_str);
+        return true;
+    }
+
+    else if (strcmp(cmd_name, "ABORT") == 0) {
+        // Allow aborting current operation
+        radio.standby();
+        LED_OFF(); // Turn off LED on abort
+        at_reset_state();
+        display_status();
+        at_send_ok();
+        return true;
+    }
+
+    else if (strcmp(cmd_name, "RESET") == 0) {
+        at_send_ok();
+        delay(100);
+        ESP.restart();
+        return true;
+    }
+
+    return false;
+}
+
+void at_handle_binary_data() {
+    reset_oled_timeout();
+    if (device_state != STATE_WAITING_FOR_DATA) {
+        return;
+    }
+
+    // Check timeout
+    if (millis() > data_receive_timeout) {
+        at_reset_state();
+        display_status();
+        at_send_error();
+        return;
+    }
+
+    // Read available binary data
+    while (Serial.available() && current_tx_total_length < expected_data_length) {
+        tx_data_buffer[current_tx_total_length++] = Serial.read();
+        // Reset timeout on successful data receive
+        data_receive_timeout = millis() + 5000; // 5 second timeout for continuous data
+    }
+
+    // Check if we have received all expected data
+    if (current_tx_total_length >= expected_data_length) {
+        // Start transmission
+        device_state = STATE_TRANSMITTING;
+        LED_ON(); // Turn on LED during transmission
+        display_status();
+
+        // Initialize transmission variables
+        fifo_empty = true;
+        current_tx_remaining_length = current_tx_total_length;
+        radio_start_transmit_status = radio.startTransmit(tx_data_buffer, current_tx_total_length);
+
+        // Note: The actual transmission handling is done in the main loop
+        // using the existing FIFO mechanism
+    }
+}
+
+void at_process_serial() {
+    if (device_state == STATE_WAITING_FOR_DATA) {
+        at_handle_binary_data();
+        return;
+    }
+
+    while (Serial.available()) {
+        char c = Serial.read();
+
+        // Handle buffer overflow
+        if (at_buffer_pos >= AT_BUFFER_SIZE - 1) {
+            at_buffer_pos = 0;
+            at_send_error();
+            continue;
+        }
+
+        at_buffer[at_buffer_pos++] = c;
+
+        // Check for command terminator
+        if (c == '\n' || (c == '\r' && at_buffer_pos > 1)) {
+            at_buffer[at_buffer_pos] = '\0';
+            at_command_ready = true;
+            break;
+        }
+    }
+
+    if (at_command_ready) {
+        if (!at_parse_command(at_buffer)) {
+            at_send_error();
+        }
+
+        // Reset buffer
+        at_buffer_pos = 0;
+        at_command_ready = false;
+    }
+}
+
 // Panic function: halts system and displays error
 void panic()
 {
   display_panic();
-  Serial.println("INIT:1:System halted");
+  Serial.print("ERROR\r\n");
   while (true)
   {
     delay(100000);
@@ -36,7 +429,6 @@ void panic()
 }
 
 // Interrupt Service Routine (ISR) called when radio's transmit FIFO has space.
-// This function MUST be of 'void' type and MUST NOT take any arguments.
 #if defined(ESP8266) || defined(ESP32)
   ICACHE_RAM_ATTR
 #endif
@@ -53,7 +445,9 @@ void setup()
   display_setup();    // Initialize display
   display_status();   // Show initial status on display
 
-  Serial.println("INIT:0:Display initialized");
+  // Initialize LED
+  pinMode(LED_PIN, OUTPUT);
+  LED_OFF();  // Start with LED off
 
   // Initialize radio module in FSK mode with specified parameters
   int radio_init_state = radio.beginFSK(current_tx_frequency,
@@ -66,8 +460,6 @@ void setup()
 
   if (radio_init_state != RADIOLIB_ERR_NONE)
   {
-    Serial.print("INIT:1:Radio initialization failed with code ");
-    Serial.println(radio_init_state);
     panic();
   }
 
@@ -77,29 +469,35 @@ void setup()
   // Configure packet mode: 0 for variable length (required for streaming)
   int packet_mode_state = radio.fixedPacketLengthMode(0);
   if (packet_mode_state != RADIOLIB_ERR_NONE) {
-    Serial.print("INIT:1:Failed to set variable packet length mode, code ");
-    Serial.println(packet_mode_state);
     panic();
   }
 
-  Serial.println("INIT:0:Radio initialized successfully");
+  // Initialize AT state
+  at_reset_state();
+
+  // Initialize activity timer
+  reset_oled_timeout();
+
+  // Send ready message
+  Serial.print("AT READY\r\n");
+  Serial.flush();
 }
 
 // Main loop, runs repeatedly
 void loop()
 {
+  // Handle AT commands
+  at_process_serial();
+
+  // Handle OLED timeout
+  if (oled_active && (millis() - last_activity_time > OLED_TIMEOUT_MS)) {
+      oled_turn_off();
+  }
+
   // Check if ISR indicated FIFO has space AND there's data remaining for the current transmission
   if (fifo_empty && current_tx_remaining_length > 0)
   {
     fifo_empty = false; // Reset ISR flag
-
-    // radio.fifoAdd parameters:
-    // 1. tx_data_buffer: Pointer to the start of the complete data buffer.
-    // 2. current_tx_total_length: The total original length of the packet.
-    // 3. &current_tx_remaining_length: Pointer to the variable holding the remaining length.
-    //    RadioLib will read from tx_data_buffer at an offset calculated from total and remaining length.
-    //    It updates current_tx_remaining_length with the new remaining length.
-    // Returns true if the entire packet (all current_tx_total_length bytes) has been successfully loaded into the FIFO.
     transmission_processing_complete = radio.fifoAdd(tx_data_buffer, current_tx_total_length, &current_tx_remaining_length);
   }
 
@@ -107,31 +505,24 @@ void loop()
   {
     transmission_processing_complete = false; // Reset flag for the next transmission cycle
 
-    // radio_start_transmit_status holds the result from the initial radio.startTransmit() call.
     if (radio_start_transmit_status == RADIOLIB_ERR_NONE)
     {
-      Serial.println("TX:0:Transmission finished successfully!");
+      at_send_ok();
     }
     else
     {
-      // This means radio.startTransmit() itself failed.
-      Serial.print("TX:1:Transmission failed to start, error code: ");
-      Serial.println(radio_start_transmit_status);
+      device_state = STATE_ERROR;
+      at_send_error();
     }
 
-    // After transmission, put the radio in standby mode to stop transmitting/idling.
-    // Important for FSK mode on SX127x as it might not turn off the transmitter automatically.
+    // After transmission, put the radio in standby mode
     radio.standby();
-    Serial.println("INIT:0:Radio set to standby mode.");
+    LED_OFF(); // Turn off LED after transmission
 
-    // Re-enable console for the next command and update the display.
-    console_loop_enable = true;
-    display_status(); // Update display (e.g., to show idle state, last status).
+    // Reset state after transmission
+    at_reset_state();
+    display_status();
   }
 
-  // If console input is enabled, run the console loop to process commands.
-  if (console_loop_enable)
-  {
-    console_loop();
-  }
+  delay(1);
 }
